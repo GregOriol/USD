@@ -27,6 +27,7 @@
 #include "pxr/imaging/hd/material.h"
 #include "pxr/imaging/hd/mesh.h"
 #include "pxr/imaging/hd/points.h"
+#include "pxr/imaging/hd/extComputation.h"
 #include "pxr/imaging/hd/bprim.h"
 #include "pxr/imaging/hd/tokens.h"
 #include "pxr/imaging/hd/repr.h"
@@ -36,6 +37,7 @@
 #include "pxr/imaging/hd/meshUtil.h"
 #include "pxr/imaging/hd/smoothNormals.h"
 #include "pxr/imaging/hd/vtBufferSource.h"
+#include "pxr/imaging/hd/sceneDelegate.h"
 
 #include <iostream>
 
@@ -59,11 +61,34 @@ void _runInMainThread(int funPointer) {
 // Only the main thread can communicate with the JS interpreter (other threads run in web workers).
 // All direct invocations of JS functions need to go through the main thread.
 void runInMainThread(std::function<void()> fun) {
-    em_queued_call q = {EM_FUNC_SIG_VI, (void*) &_runInMainThread};
-    q.args[0].vp = (void *) &fun;
-    q.returnValue.vp = 0;
-    emscripten_sync_run_in_main_thread(&q);
+    emscripten_sync_run_in_main_runtime_thread(EM_FUNC_SIG_VI, &_runInMainThread, (int)&fun);
 }
+
+// Null RPrim that does nothing - used for skeleton debug visualization meshes
+class NullRprim final : public HdMesh {
+public:
+    NullRprim(SdfPath const& id) : HdMesh(id) {}
+    virtual ~NullRprim() = default;
+
+    void Sync(HdSceneDelegate *delegate, HdRenderParam *renderParam,
+              HdDirtyBits *dirtyBits, TfToken const &reprToken) override {
+        // Do nothing - this is an invisible mesh
+        *dirtyBits &= ~HdChangeTracker::AllSceneDirtyBits;
+    }
+
+    HdDirtyBits GetInitialDirtyBitsMask() const override {
+        return HdChangeTracker::Clean;
+    }
+
+    void Finalize(HdRenderParam *renderParam) override {}
+
+protected:
+    HdDirtyBits _PropagateDirtyBits(HdDirtyBits bits) const override {
+        return bits;
+    }
+
+    void _InitRepr(TfToken const &reprToken, HdDirtyBits *dirtyBits) override {}
+};
 
 class Emscripten_Rprim final : public HdMesh {
 public:
@@ -103,11 +128,154 @@ public:
         // Update points
         if (HdChangeTracker::IsPrimvarDirty(*dirtyBits, id, HdTokens->points)) {
             VtValue value = delegate->Get(id, HdTokens->points);
-            _points = value.Get<VtVec3fArray>();
-            _normalsValid = false;
-            runInMainThread([&]() {
-                _rPrim.call<void>("updatePoints", val(typed_memory_view(3 * _points.size(), reinterpret_cast<float*>(_points.data()))));
-            });
+            // Safety check: For skeletal meshes, points may come from skinning computations
+            // If the VtValue is empty, we skip the update (points will be provided later)
+            if (!value.IsEmpty() && value.IsHolding<VtVec3fArray>()) {
+                _points = value.Get<VtVec3fArray>();
+                _normalsValid = false;
+                if (_points.size() > 0) {
+                    runInMainThread([&]() {
+                        _rPrim.call<void>("updatePoints", val(typed_memory_view(3 * _points.size(), reinterpret_cast<float*>(_points.data()))));
+                    });
+                }
+            } else {
+                // For skeletal meshes, try to get skinned points via ExtComputation
+                HdExtComputationPrimvarDescriptorVector compPrimvars =
+                    delegate->GetExtComputationPrimvarDescriptors(id, HdInterpolationVertex);
+                for (const auto& cpv : compPrimvars) {
+                    if (cpv.name == HdTokens->points) {
+                        SdfPath skinningCompId = cpv.sourceComputationId;
+                        _skinningCompId = skinningCompId;
+                        _hasSkinning = true;
+
+                        // Get computation inputs (from aggregator - static data)
+                        HdExtComputationInputDescriptorVector inputs =
+                            delegate->GetExtComputationInputDescriptors(skinningCompId);
+
+                        VtVec3fArray restPoints;
+                        GfMatrix4f geomBindXform;  // Note: GfMatrix4f, not GfMatrix4d
+                        VtVec2fArray influences;
+                        int numInfluencesPerComponent = 0;
+                        bool hasConstantInfluences = false;  // Default to false (per-vertex influences)
+
+                        for (const auto& inp : inputs) {
+                            VtValue val = delegate->GetExtComputationInput(inp.sourceComputationId, inp.name);
+                            if (inp.name == TfToken("restPoints") && val.IsHolding<VtVec3fArray>()) {
+                                restPoints = val.UncheckedGet<VtVec3fArray>();
+                            } else if (inp.name == TfToken("geomBindXform")) {
+                                // Handle both GfMatrix4f and GfMatrix4d
+                                if (val.IsHolding<GfMatrix4f>()) {
+                                    geomBindXform = val.UncheckedGet<GfMatrix4f>();
+                                } else if (val.IsHolding<GfMatrix4d>()) {
+                                    geomBindXform = GfMatrix4f(val.UncheckedGet<GfMatrix4d>());
+                                }
+                            } else if (inp.name == TfToken("influences") && val.IsHolding<VtVec2fArray>()) {
+                                influences = val.UncheckedGet<VtVec2fArray>();
+                            } else if (inp.name == TfToken("numInfluencesPerComponent") && val.IsHolding<int>()) {
+                                numInfluencesPerComponent = val.UncheckedGet<int>();
+                            } else if (inp.name == TfToken("hasConstantInfluences") && val.IsHolding<bool>()) {
+                                hasConstantInfluences = val.UncheckedGet<bool>();
+                            }
+                        }
+
+                        // Get scene inputs (from skeleton - animated data)
+                        TfTokenVector sceneInputNames = delegate->GetExtComputationSceneInputNames(skinningCompId);
+                        VtMatrix4fArray skinningXforms;
+                        GfMatrix4d skelLocalToWorld;
+
+                        for (const auto& inputName : sceneInputNames) {
+                            VtValue val = delegate->GetExtComputationInput(skinningCompId, inputName);
+                            if (inputName == TfToken("skinningXforms") && val.IsHolding<VtMatrix4fArray>()) {
+                                skinningXforms = val.UncheckedGet<VtMatrix4fArray>();
+                            } else if (inputName == TfToken("skelLocalToWorld") && val.IsHolding<GfMatrix4d>()) {
+                                skelLocalToWorld = val.UncheckedGet<GfMatrix4d>();
+                            }
+                        }
+
+                        // Perform CPU skinning if we have all the data
+                        if (restPoints.size() > 0 && skinningXforms.size() > 0 && numInfluencesPerComponent > 0 && influences.size() > 0) {
+                            _points.resize(restPoints.size());
+
+                            // Check if we have constant influences (rigid binding - all verts use same influences)
+                            // or per-vertex influences
+                            bool useConstantInfluences = hasConstantInfluences ||
+                                (influences.size() == (size_t)numInfluencesPerComponent);
+
+                            // LBS skinning algorithm (matches UsdSkelSkinPointsLBS):
+                            // 1. Transform rest point by geomBindXform
+                            // 2. For each influence, transform by joint's skinning xform and blend
+                            for (size_t i = 0; i < restPoints.size(); ++i) {
+                                // Step 1: Transform rest point by geomBindXform
+                                GfVec3f initialP = geomBindXform.Transform(restPoints[i]);
+                                GfVec3f skinnedPoint(0, 0, 0);
+
+                                // For constant influences, all vertices use the same influence set (index 0)
+                                // For per-vertex influences, each vertex has its own set
+                                size_t influenceStart = useConstantInfluences ? 0 : (i * numInfluencesPerComponent);
+
+                                for (int j = 0; j < numInfluencesPerComponent; ++j) {
+                                    size_t influenceIdx = influenceStart + j;
+                                    if (influenceIdx >= influences.size()) break;
+
+                                    const GfVec2f& influence = influences[influenceIdx];
+                                    int jointIdx = static_cast<int>(influence[0]);
+                                    float weight = influence[1];
+
+                                    if (weight != 0.0f && jointIdx >= 0 && jointIdx < (int)skinningXforms.size()) {
+                                        // Step 2: Transform by joint's skinning transform
+                                        GfVec3f transformedPoint = skinningXforms[jointIdx].TransformAffine(initialP);
+                                        skinnedPoint += weight * transformedPoint;
+                                    }
+                                }
+                                _points[i] = skinnedPoint;
+                            }
+                            _normalsValid = false;
+                        } else if (restPoints.size() > 0) {
+                            // Fallback to rest pose
+                            _points = restPoints;
+                            _normalsValid = false;
+                        }
+
+                        if (_points.size() > 0) {
+                            runInMainThread([&]() {
+                                _rPrim.call<void>("updatePoints", val(typed_memory_view(3 * _points.size(), reinterpret_cast<float*>(_points.data()))));
+                            });
+                            break;
+                        }
+                    }
+                }
+
+                // Fallback: If no ExtComputation found and no points, try to get points directly
+                // This handles cases where skeletal mesh uses deprecated binding without SkelBindingAPI
+                if (_points.size() == 0 && compPrimvars.size() == 0) {
+                    // Try to get rest points from the 'points' primvar directly
+                    HdPrimvarDescriptorVector primvars = delegate->GetPrimvarDescriptors(id, HdInterpolationVertex);
+                    for (const auto& pv : primvars) {
+                        if (pv.name == HdTokens->points) {
+                            VtValue val = delegate->Get(id, HdTokens->points);
+                            if (val.IsHolding<VtVec3fArray>()) {
+                                _points = val.UncheckedGet<VtVec3fArray>();
+                            }
+                            break;
+                        }
+                    }
+
+                    // If still no points, try skel:restPoints or other common names
+                    if (_points.size() == 0) {
+                        VtValue restVal = delegate->Get(id, TfToken("skel:restPoints"));
+                        if (restVal.IsHolding<VtVec3fArray>()) {
+                            _points = restVal.UncheckedGet<VtVec3fArray>();
+                        }
+                    }
+
+                    if (_points.size() > 0) {
+                        _normalsValid = false;
+                        runInMainThread([&]() {
+                            _rPrim.call<void>("updatePoints", val(typed_memory_view(3 * _points.size(), reinterpret_cast<float*>(_points.data()))));
+                        });
+                    }
+                }
+            }
         }
 
         if (HdChangeTracker::IsTopologyDirty(*dirtyBits, id)) {
@@ -218,6 +386,10 @@ private:
     bool _normalsValid;
     bool _smoothNormals;
 
+    // Skeletal animation support
+    bool _hasSkinning = false;
+    SdfPath _skinningCompId;
+
     // Send primvar data to JS
     void _SendPrimvar(const VtValue &value, const std::string &name, const HdInterpolation &interpolation)
     {
@@ -277,6 +449,7 @@ private:
                                 break;
                             }
                             case HdInterpolationConstant:
+                            case HdInterpolationUniform:
                             case HdInterpolationVertex: {
                                 _SendPrimvar(value, primvar.name.GetString(), ip);
                                 break;
@@ -373,7 +546,8 @@ const TfTokenVector WebRenderDelegate::SUPPORTED_RPRIM_TYPES =
 
 const TfTokenVector WebRenderDelegate::SUPPORTED_SPRIM_TYPES =
 {
-    HdPrimTypeTokens->material
+    HdPrimTypeTokens->material,
+    HdPrimTypeTokens->extComputation  // Required for UsdSkel skinning computations
 };
 
 const TfTokenVector WebRenderDelegate::SUPPORTED_BPRIM_TYPES =
@@ -437,6 +611,16 @@ HdRprim *
 WebRenderDelegate::CreateRprim(TfToken const& typeId,
                                     SdfPath const& rprimId)
 {
+    // Skip skeleton debug visualization meshes
+    // These are created by UsdSkelImagingSkeletonAdapter and have "Skeleton" as the prim name
+    // We return a NullRprim that does nothing instead of nullptr to avoid Hydra tracking errors
+    std::string pathStr = rprimId.GetAsString();
+    if (pathStr.find("/Skeleton") != std::string::npos &&
+        (pathStr.rfind("/Skeleton") == pathStr.length() - 9 ||
+         pathStr.find("/Skeleton/") != std::string::npos)) {
+        return new NullRprim(rprimId);
+    }
+
     return new Emscripten_Rprim(typeId, rprimId, _renderDelegateInterface);
 }
 
@@ -452,6 +636,9 @@ WebRenderDelegate::CreateSprim(TfToken const& typeId,
 {
     if (typeId == HdPrimTypeTokens->material) {
         return new Emscripten_Material(sprimId, _renderDelegateInterface);
+    } else if (typeId == HdPrimTypeTokens->extComputation) {
+        // Return base extComputation for skeletal skinning support
+        return new HdExtComputation(sprimId);
     } else {
         TF_CODING_ERROR("Unknown Sprim Type %s", typeId.GetText());
     }
@@ -464,6 +651,8 @@ WebRenderDelegate::CreateFallbackSprim(TfToken const& typeId)
 {
     if (typeId == HdPrimTypeTokens->material) {
         return new Emscripten_Material(SdfPath::EmptyPath(), _renderDelegateInterface);
+    } else if (typeId == HdPrimTypeTokens->extComputation) {
+        return new HdExtComputation(SdfPath::EmptyPath());
     } else {
         TF_CODING_ERROR("Unknown Sprim Type %s", typeId.GetText());
     }
@@ -483,7 +672,6 @@ WebRenderDelegate::CreateBprim(TfToken const& typeId,
                                     SdfPath const& bprimId)
 {
     TF_CODING_ERROR("Unknown Bprim Type %s", typeId.GetText());
-
     return nullptr;
 }
 
@@ -491,7 +679,6 @@ HdBprim *
 WebRenderDelegate::CreateFallbackBprim(TfToken const& typeId)
 {
     TF_CODING_ERROR("Unknown Bprim Type %s", typeId.GetText());
-
     return nullptr;
 }
 

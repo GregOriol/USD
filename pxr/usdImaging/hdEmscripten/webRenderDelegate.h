@@ -19,6 +19,7 @@
 #include "pxr/base/gf/vec4i.h"
 
 #include <emscripten/bind.h>
+#include <emscripten.h>
 
 PXR_NAMESPACE_OPEN_SCOPE
 
@@ -28,7 +29,6 @@ public:
     WebRenderDelegate(emscripten::val renderDelegateInterface) :
              _renderDelegateInterface(renderDelegateInterface)
     {
-
     };
     virtual ~WebRenderDelegate() = default;
 

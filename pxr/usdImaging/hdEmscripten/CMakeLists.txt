@@ -13,6 +13,7 @@ pxr_library(hdEmscripten
       usd
       usdUtils
       sdf
+      usdSkel
       -Wl,--whole-archive usdShaders -Wl,--no-whole-archive
 
     PUBLIC_CLASSES
@@ -44,6 +45,8 @@ add_resources(usdLux)
 add_resources(ar)
 add_resources(usdGeom)
 add_resources(ndr)
+add_resources(usdSkel)
+add_resources(usdSkelImaging)
 
 list(APPEND RESOURCE_PARAMETERS "--preload-file ${PROJECT_BINARY_DIR}/plugins_plugInfo.json@/usd/plugInfo.json")
 
@@ -68,6 +71,7 @@ pxr_cpp_bin(${BINDINGS_NAME}
   LIBRARIES
       hdEmscripten
       usdImaging
+      -Wl,--whole-archive usdSkelImaging -Wl,--no-whole-archive
       ${RESOURCE_PARAMETERS}
 )
 

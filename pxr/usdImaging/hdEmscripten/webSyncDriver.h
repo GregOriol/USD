@@ -23,6 +23,7 @@
 
 #include <memory>
 #include <string>
+#include <set>
 
 PXR_NAMESPACE_OPEN_SCOPE
 
@@ -195,6 +196,7 @@ private:
         _delegate = new UsdImagingDelegate(_renderIndex, delegateId);
 
         _stage = usdStage;
+
         _delegate->Populate(_stage->GetPseudoRoot());
 
         _geometryPass = HdRenderPassSharedPtr(
