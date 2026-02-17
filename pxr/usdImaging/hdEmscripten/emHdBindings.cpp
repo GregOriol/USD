@@ -2,27 +2,22 @@
 
 #include "webSyncDriver.h"
 
+#include <emscripten.h>
+#include <emscripten/val.h>
 #include <emscripten/bind.h>
 using namespace emscripten;
 
-std::shared_ptr<pxr::HdWebSyncDriver> CreateFromStage(emscripten::val renderDelegateInterface, pxr::UsdStageRefPtr const& stage) {
-  std::shared_ptr<pxr::HdWebSyncDriver> result(new pxr::HdWebSyncDriver(renderDelegateInterface, stage));
+PXR_NAMESPACE_USING_DIRECTIVE
 
-  return result;
-}
-
-EMSCRIPTEN_BINDINGS(test_usd_imaging_emscripten) {
-  class_<pxr::HdWebSyncDriver>("HdWebSyncDriver")
-    .constructor<emscripten::val, std::string>()
-    .class_function("CreateFromStage", &CreateFromStage)
-    .function("Draw", &pxr::HdWebSyncDriver::Draw)
-    .function("getFile", &pxr::HdWebSyncDriver::getFile)
-    .function("GetStage", &pxr::HdWebSyncDriver::GetStage)
-    .function("SetTime", &pxr::HdWebSyncDriver::SetTime)
-    .function("GetTime", &pxr::HdWebSyncDriver::GetTime)
-    .smart_ptr<std::shared_ptr<pxr::HdWebSyncDriver>>("std::shared_ptr<pxr::HdWebSyncDriver>")
-    ;
-
-  register_vector<int>("VectorInt");
-  register_vector<double>("VectorDouble");
+// Embind bindings for HdWebSyncDriver class
+// This exposes the driver to JavaScript as: new Module.HdWebSyncDriver(renderInterface, filePath)
+// Note: UsdStageRefPtr is already registered in wrapStageJs.cpp
+EMSCRIPTEN_BINDINGS(HdBindings) {
+    class_<HdWebSyncDriver>("HdWebSyncDriver")
+        .constructor<emscripten::val, std::string const&>()
+        .function("Draw", &HdWebSyncDriver::Draw)
+        .function("SetTime", &HdWebSyncDriver::SetTime)
+        .function("GetTime", &HdWebSyncDriver::GetTime)
+        .function("GetStage", &HdWebSyncDriver::GetStage)
+        .function("getFile", &HdWebSyncDriver::getFile);
 }

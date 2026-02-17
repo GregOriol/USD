@@ -27,6 +27,7 @@
 #include "pxr/imaging/hd/material.h"
 #include "pxr/imaging/hd/mesh.h"
 #include "pxr/imaging/hd/points.h"
+#include "pxr/imaging/hd/extComputation.h"
 #include "pxr/imaging/hd/bprim.h"
 #include "pxr/imaging/hd/tokens.h"
 #include "pxr/imaging/hd/repr.h"
@@ -36,6 +37,15 @@
 #include "pxr/imaging/hd/meshUtil.h"
 #include "pxr/imaging/hd/smoothNormals.h"
 #include "pxr/imaging/hd/vtBufferSource.h"
+#include "pxr/imaging/hd/sceneDelegate.h"
+
+// SdfAssetPath for explicit material parameter conversion (avoids embind ODR issue)
+#include "pxr/usd/sdf/assetPath.h"
+// Embind type conversion specializations - must be visible in any TU
+// that converts these types via VtValue::_GetJsVal() / emscripten::val()
+#include "pxr/base/tf/wrapTokenJs.h"
+#include "pxr/usd/sdf/wrapAssetPathJs.h"
+#include "pxr/usd/sdf/wrapPathJs.h"
 
 #include <iostream>
 
@@ -62,6 +72,32 @@ void _runInMainThread(int funPointer) {
 void runInMainThread(std::function<void()> fun) {
     emscripten_sync_run_in_main_runtime_thread(EM_FUNC_SIG_VI, _runInMainThread, (void *) &fun);
 }
+
+// Null RPrim that does nothing - used for skeleton debug visualization meshes
+class NullRprim final : public HdMesh {
+public:
+    NullRprim(SdfPath const& id) : HdMesh(id) {}
+    virtual ~NullRprim() = default;
+
+    void Sync(HdSceneDelegate *delegate, HdRenderParam *renderParam,
+              HdDirtyBits *dirtyBits, TfToken const &reprToken) override {
+        // Do nothing - this is an invisible mesh
+        *dirtyBits &= ~HdChangeTracker::AllSceneDirtyBits;
+    }
+
+    HdDirtyBits GetInitialDirtyBitsMask() const override {
+        return HdChangeTracker::Clean;
+    }
+
+    void Finalize(HdRenderParam *renderParam) override {}
+
+protected:
+    HdDirtyBits _PropagateDirtyBits(HdDirtyBits bits) const override {
+        return bits;
+    }
+
+    void _InitRepr(TfToken const &reprToken, HdDirtyBits *dirtyBits) override {}
+};
 
 class Emscripten_Rprim final : public HdMesh {
 public:
@@ -100,12 +136,125 @@ public:
 
         // Update points
         if (HdChangeTracker::IsPrimvarDirty(*dirtyBits, id, HdTokens->points)) {
-            VtValue value = delegate->Get(id, HdTokens->points);
-            _points = value.Get<VtVec3fArray>();
-            _normalsValid = false;
-            runInMainThread([&]() {
-                _rPrim.call<void>("updatePoints", val(typed_memory_view(3 * _points.size(), reinterpret_cast<float*>(_points.data()))));
-            });
+            bool pointsUpdated = false;
+
+            // Check for ExtComputation-based skinning (must be checked BEFORE
+            // delegate->Get() which returns unskinned rest points for skinned meshes)
+            if (!_hasSkinning) {
+                // First time: discover if this mesh has skinning computations
+                HdExtComputationPrimvarDescriptorVector compPrimvars =
+                    delegate->GetExtComputationPrimvarDescriptors(id, HdInterpolationVertex);
+                for (const auto& cpv : compPrimvars) {
+                    if (cpv.name == HdTokens->points) {
+                        _skinningCompId = cpv.sourceComputationId;
+                        _hasSkinning = true;
+                        break;
+                    }
+                }
+            }
+
+            if (_hasSkinning) {
+                // Cache constant skinning data on first frame
+                if (!_skinningDataCached) {
+                    HdExtComputationInputDescriptorVector inputs =
+                        delegate->GetExtComputationInputDescriptors(_skinningCompId);
+
+                    VtVec3fArray restPoints;
+                    GfMatrix4f geomBindXform;
+                    bool hasConstantInfluences = false;
+
+                    for (const auto& inp : inputs) {
+                        VtValue val = delegate->GetExtComputationInput(inp.sourceComputationId, inp.name);
+                        if (inp.name == TfToken("restPoints") && val.IsHolding<VtVec3fArray>()) {
+                            restPoints = val.UncheckedGet<VtVec3fArray>();
+                        } else if (inp.name == TfToken("geomBindXform")) {
+                            if (val.IsHolding<GfMatrix4f>()) {
+                                geomBindXform = val.UncheckedGet<GfMatrix4f>();
+                            } else if (val.IsHolding<GfMatrix4d>()) {
+                                geomBindXform = GfMatrix4f(val.UncheckedGet<GfMatrix4d>());
+                            }
+                        } else if (inp.name == TfToken("influences") && val.IsHolding<VtVec2fArray>()) {
+                            _influences = val.UncheckedGet<VtVec2fArray>();
+                        } else if (inp.name == TfToken("numInfluencesPerComponent") && val.IsHolding<int>()) {
+                            _numInfluencesPerComponent = val.UncheckedGet<int>();
+                        } else if (inp.name == TfToken("hasConstantInfluences") && val.IsHolding<bool>()) {
+                            hasConstantInfluences = val.UncheckedGet<bool>();
+                        }
+                    }
+
+                    // Pre-transform rest points by geomBindXform (constant)
+                    _boundRestPoints.resize(restPoints.size());
+                    for (size_t i = 0; i < restPoints.size(); ++i) {
+                        _boundRestPoints[i] = geomBindXform.Transform(restPoints[i]);
+                    }
+
+                    _useConstantInfluences = hasConstantInfluences ||
+                        (_influences.size() == (size_t)_numInfluencesPerComponent);
+                    _skinningDataCached = true;
+                }
+
+                // Only fetch time-varying skinning transforms each frame
+                VtMatrix4fArray skinningXforms;
+                VtValue val = delegate->GetExtComputationInput(_skinningCompId, TfToken("skinningXforms"));
+                if (val.IsHolding<VtMatrix4fArray>()) {
+                    skinningXforms = val.UncheckedGet<VtMatrix4fArray>();
+                }
+
+                // Perform CPU skinning
+                if (_boundRestPoints.size() > 0 && skinningXforms.size() > 0 &&
+                    _numInfluencesPerComponent > 0 && _influences.size() > 0) {
+                    _points.resize(_boundRestPoints.size());
+
+                    const int numInf = _numInfluencesPerComponent;
+                    const bool constInf = _useConstantInfluences;
+                    const GfVec2f* infData = _influences.cdata();
+                    const size_t infSize = _influences.size();
+                    const GfMatrix4f* xforms = skinningXforms.cdata();
+                    const int numXforms = (int)skinningXforms.size();
+                    const GfVec3f* restData = _boundRestPoints.cdata();
+
+                    for (size_t i = 0; i < _boundRestPoints.size(); ++i) {
+                        const GfVec3f& initialP = restData[i];
+                        GfVec3f skinnedPoint(0, 0, 0);
+                        size_t influenceStart = constInf ? 0 : (i * numInf);
+
+                        for (int j = 0; j < numInf; ++j) {
+                            size_t influenceIdx = influenceStart + j;
+                            if (influenceIdx >= infSize) break;
+
+                            int jointIdx = static_cast<int>(infData[influenceIdx][0]);
+                            float weight = infData[influenceIdx][1];
+
+                            if (weight != 0.0f && jointIdx >= 0 && jointIdx < numXforms) {
+                                skinnedPoint += weight * xforms[jointIdx].TransformAffine(initialP);
+                            }
+                        }
+                        _points[i] = skinnedPoint;
+                    }
+                    _normalsValid = false;
+                    pointsUpdated = true;
+                } else if (_boundRestPoints.size() > 0) {
+                    _points = _boundRestPoints;
+                    _normalsValid = false;
+                    pointsUpdated = true;
+                }
+            }
+
+            if (!pointsUpdated) {
+                // Non-skinned mesh: get points directly
+                VtValue value = delegate->Get(id, HdTokens->points);
+                if (!value.IsEmpty() && value.IsHolding<VtVec3fArray>()) {
+                    _points = value.Get<VtVec3fArray>();
+                    _normalsValid = false;
+                    pointsUpdated = true;
+                }
+            }
+
+            if (pointsUpdated && _points.size() > 0) {
+                runInMainThread([&]() {
+                    _rPrim.call<void>("updatePoints", val(typed_memory_view(3 * _points.size(), reinterpret_cast<float*>(_points.data()))));
+                });
+            }
         }
 
         if (HdChangeTracker::IsTopologyDirty(*dirtyBits, id)) {
@@ -216,6 +365,16 @@ private:
     bool _normalsValid;
     bool _smoothNormals;
 
+    // Skeletal animation support
+    bool _hasSkinning = false;
+    SdfPath _skinningCompId;
+    // Cached constant skinning data (set once, reused every frame)
+    bool _skinningDataCached = false;
+    VtVec3fArray _boundRestPoints;  // rest points pre-transformed by geomBindXform
+    VtVec2fArray _influences;
+    int _numInfluencesPerComponent = 0;
+    bool _useConstantInfluences = false;
+
     // Send primvar data to JS
     void _SendPrimvar(const VtValue &value, const std::string &name, const HdInterpolation &interpolation)
     {
@@ -275,6 +434,7 @@ private:
                                 break;
                             }
                             case HdInterpolationConstant:
+                            case HdInterpolationUniform:
                             case HdInterpolationVertex: {
                                 _SendPrimvar(value, primvar.name.GetString(), ip);
                                 break;
@@ -325,7 +485,21 @@ public:
                 for (auto& node : network.nodes) {
                     val parameters = val::object();
                     for (auto &[parameterName, value] : node.parameters) {
-                    parameters.set(parameterName, value._GetJsVal());
+                        // SdfAssetPath needs explicit conversion because the
+                        // embind TypeID specialization may not be visible in
+                        // all TUs that instantiate VtValue templates (ODR issue).
+                        if (value.IsHolding<SdfAssetPath>()) {
+                            const SdfAssetPath& assetPath = value.UncheckedGet<SdfAssetPath>();
+                            // Use authored asset path — the JS TextureRegistry
+                            // handles USDZ "0/" layer prefixes with its fallback
+                            // mechanism. Resolved paths contain the full package
+                            // path (e.g. //file.usdz[0/tex.png]) which would get
+                            // double-bracketed by the JS resource path constructor.
+                            const std::string& path = assetPath.GetAssetPath();
+                            parameters.set(parameterName, val(path));
+                        } else {
+                            parameters.set(parameterName, value._GetJsVal());
+                        }
                     }
 
                     _sPrim.call<val>("updateNode", networkId.GetString(), node.path.GetAsString(), parameters);
@@ -371,7 +545,8 @@ const TfTokenVector WebRenderDelegate::SUPPORTED_RPRIM_TYPES =
 
 const TfTokenVector WebRenderDelegate::SUPPORTED_SPRIM_TYPES =
 {
-    HdPrimTypeTokens->material
+    HdPrimTypeTokens->material,
+    HdPrimTypeTokens->extComputation  // Required for UsdSkel skinning computations
 };
 
 const TfTokenVector WebRenderDelegate::SUPPORTED_BPRIM_TYPES =
@@ -435,6 +610,16 @@ HdRprim *
 WebRenderDelegate::CreateRprim(TfToken const& typeId,
                                     SdfPath const& rprimId)
 {
+    // Skip skeleton debug visualization meshes
+    // These are created by UsdSkelImagingSkeletonAdapter and have "Skeleton" as the prim name
+    // We return a NullRprim that does nothing instead of nullptr to avoid Hydra tracking errors
+    std::string pathStr = rprimId.GetAsString();
+    if (pathStr.find("/Skeleton") != std::string::npos &&
+        (pathStr.rfind("/Skeleton") == pathStr.length() - 9 ||
+         pathStr.find("/Skeleton/") != std::string::npos)) {
+        return new NullRprim(rprimId);
+    }
+
     return new Emscripten_Rprim(typeId, rprimId, _renderDelegateInterface);
 }
 
@@ -450,6 +635,9 @@ WebRenderDelegate::CreateSprim(TfToken const& typeId,
 {
     if (typeId == HdPrimTypeTokens->material) {
         return new Emscripten_Material(sprimId, _renderDelegateInterface);
+    } else if (typeId == HdPrimTypeTokens->extComputation) {
+        // Return base extComputation for skeletal skinning support
+        return new HdExtComputation(sprimId);
     } else {
         TF_CODING_ERROR("Unknown Sprim Type %s", typeId.GetText());
     }
@@ -462,6 +650,8 @@ WebRenderDelegate::CreateFallbackSprim(TfToken const& typeId)
 {
     if (typeId == HdPrimTypeTokens->material) {
         return new Emscripten_Material(SdfPath::EmptyPath(), _renderDelegateInterface);
+    } else if (typeId == HdPrimTypeTokens->extComputation) {
+        return new HdExtComputation(SdfPath::EmptyPath());
     } else {
         TF_CODING_ERROR("Unknown Sprim Type %s", typeId.GetText());
     }

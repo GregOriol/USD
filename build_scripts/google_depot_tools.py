@@ -101,7 +101,7 @@ def process_dir(dir_path, required_submodules):
 
         else:
             if not submodule_path.is_dir():
-                submodule_path.mkdir()
+                submodule_path.mkdir(parents=True)
 
             log(f"Shallow cloning '{git_url}' at '{git_tag}' into '{submodule_path}'")
             shallow_clone(git, git_url, git_tag)

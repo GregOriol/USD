@@ -542,6 +542,10 @@ def ComputeSHA256Hash(filename):
 def PatchFile(filename, patches, multiLineMatches=False):
     """Applies patches to the specified file. patches is a list of tuples
     (old string, new string)."""
+    if not os.path.isfile(filename):
+        PrintInfo("PatchFile: skipping {filename} (file not found)"
+                  .format(filename=filename))
+        return
     if multiLineMatches:
         oldLines = [open(filename, 'r').read()]
     else:
